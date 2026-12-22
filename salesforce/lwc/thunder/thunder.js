@@ -2,6 +2,7 @@ import { LightningElement, wire, api } from 'lwc';
 import { setTabLabel, setTabIcon, IsConsoleNavigation, getFocusedTabInfo } from 'lightning/platformWorkspaceApi';
 import { NavigationMixin } from 'lightning/navigation';
 import { CloseActionScreenEvent } from 'lightning/actions';
+import { subscribe as empSubscribe, unsubscribe as empUnsubscribe, onError as empOnError, isEmpEnabled } from 'lightning/empApi';
 
 import { getPicklistValuesByRecordType } from './ui.js';
 
@@ -28,6 +29,88 @@ function concatBuffers(buffers) {
 		offset += buf.byteLength;
 	}
 	return combined.buffer;
+}
+
+// Event subscriptions opened by the Go app through thunderSubscribe. empApi
+// reports errors through one listener for the whole page, so each entry keeps
+// the callbacks that should hear about errors on its channel.
+const eventSubscriptions = new Set();
+let empErrorListenerRegistered = false;
+
+function describeEmpError(error) {
+	if (typeof error === 'string') {
+		return error;
+	}
+	try {
+		return JSON.stringify(error);
+	} catch (e) {
+		return String(error);
+	}
+}
+
+function registerEmpErrorListener() {
+	if (empErrorListenerRegistered) {
+		return;
+	}
+	empErrorListenerRegistered = true;
+	empOnError((error) => {
+		const text = describeEmpError(error);
+		eventSubscriptions.forEach((entry) => {
+			// An error that names a channel goes only to that channel's
+			// subscriptions; one that names none (a failed handshake or
+			// connect) goes to all of them.
+			if (error && error.subscription && error.subscription !== entry.channel) {
+				return;
+			}
+			if (entry.reject) {
+				// The subscribe request is still waiting, so this error is
+				// its result.
+				eventSubscriptions.delete(entry);
+				entry.reject(new Error(text));
+			} else {
+				entry.onError(text);
+			}
+		});
+	});
+}
+
+// Subscribes to a streaming channel for the Go app. onMessage receives each
+// message as a JSON string; onError receives a description of each error
+// reported after the subscription starts. Resolves to a handle for
+// thunderUnsubscribe.
+function thunderSubscribe(channel, replayId, onMessage, onError) {
+	return isEmpEnabled().then((enabled) => {
+		if (!enabled) {
+			throw new Error('lightning/empApi is not available on this page');
+		}
+		registerEmpErrorListener();
+		return new Promise((resolve, reject) => {
+			const entry = { channel, onError, subscription: null, reject };
+			eventSubscriptions.add(entry);
+			empSubscribe(channel, replayId, (message) => onMessage(JSON.stringify(message))).then(
+				(subscription) => {
+					entry.subscription = subscription;
+					entry.reject = null;
+					resolve(entry);
+				},
+				(err) => {
+					eventSubscriptions.delete(entry);
+					reject(err);
+				}
+			);
+		});
+	});
+}
+
+function thunderUnsubscribe(entry) {
+	if (!entry) {
+		return Promise.resolve();
+	}
+	eventSubscriptions.delete(entry);
+	if (!entry.subscription) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => empUnsubscribe(entry.subscription, resolve));
 }
 
 export default class Thunder extends NavigationMixin(LightningElement) {
@@ -109,6 +192,10 @@ export default class Thunder extends NavigationMixin(LightningElement) {
 		globalThis.thunderExit = () => this.exitApp();
 		globalThis.thunderExitToRecord = (recordId) => this.exitToRecord(recordId);
 		globalThis.thunderCloseModal = () => this.closeModal();
+
+		// Expose platform event subscriptions (lightning/empApi) to Go WASM
+		globalThis.thunderSubscribe = thunderSubscribe;
+		globalThis.thunderUnsubscribe = thunderUnsubscribe;
 
 		// Expose function to get recordId for a specific div
 		globalThis.getRecordIdForDiv = (div) => divRecordIdMap.get(div);

@@ -29,3 +29,11 @@ func TestPillWithRemove(t *testing.T) {
 		t.Error("Pill returned nil when onRemove is provided")
 	}
 }
+
+func TestBadgeWithDefaultVariantHasNoEmptyClass(t *testing.T) {
+	assertClasses(t, queryElement(t, BadgeWithVariant("New", BadgeDefault), "span"), "slds-badge")
+}
+
+func TestBadgeWithVariantAddsThemeClass(t *testing.T) {
+	assertClasses(t, queryElement(t, BadgeWithVariant("Healthy", BadgeSuccess), "span"), "slds-badge", "slds-theme_success")
+}

@@ -651,6 +651,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// Set up HTTP handlers
 	http.HandleFunc("/services/", proxyHandler)
 	http.HandleFunc("/cometd/", proxyHandler)
+	http.HandleFunc("/thunder/events", eventsHandler)
 	http.HandleFunc("/api/settings", settingsHandler)
 	http.HandleFunc("/bundle.wasm", wasmHandler)
 	http.HandleFunc("/wasm_exec.js", wasmExecHandler)
@@ -1359,20 +1360,32 @@ const staticResourceLimit = 5 * 1024 * 1024
 // always carries a parts.json manifest recording the total chunk count (1 when
 // the bundle fits in a single resource); the runtime loader treats a resource
 // without that manifest as a legacy single-part app.
+// visualforceEventsFile is the name, inside the first WASM static resource, of
+// the Streaming API client that Visualforce pages load for api.Subscribe.
+const visualforceEventsFile = "thunder_events.js"
+
+// cometdAPIVersion is the Streaming API version Visualforce pages subscribe
+// with. It matches the API version of the deployed metadata.
+const cometdAPIVersion = "58.0"
+
 // runtimeExtras returns the extra files to pack into the first WASM static
-// resource: the Go runtime (wasm_exec.js) from the SDK that built the bundle.
-// Taking it from the same SDK keeps the runtime in lockstep with the compiler.
-// Visualforce pages load it from the resource as a script; LWC deployments load
-// the runtime through the go LWC and ignore it. It ships unconditionally so
-// WASM-only redeploys (--app-only, --watch) don't need to know how the app was
-// originally deployed.
+// resource: the Go runtime (wasm_exec.js) from the SDK that built the bundle,
+// and the Streaming API client (thunder_events.js) behind api.Subscribe.
+// Taking the runtime from the same SDK keeps it in lockstep with the compiler.
+// Visualforce pages load both from the resource as scripts; LWC deployments
+// load the runtime through the go LWC, subscribe through lightning/empApi, and
+// ignore both files. They ship unconditionally so WASM-only redeploys
+// (--app-only, --watch) don't need to know how the app was originally deployed.
 func runtimeExtras() ([]zipEntry, error) {
 	wasmExecPath := filepath.Join(runtime.GOROOT(), "lib", "wasm", "wasm_exec.js")
 	wasmExec, err := os.ReadFile(wasmExecPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read wasm_exec.js from the Go SDK: %w", err)
 	}
-	return []zipEntry{{name: "wasm_exec.js", data: wasmExec}}, nil
+	return []zipEntry{
+		{name: "wasm_exec.js", data: wasmExec},
+		{name: visualforceEventsFile, data: salesforce.VisualforceEventsJS},
+	}, nil
 }
 
 func splitAndZip(wasmData []byte, firstChunkExtras ...zipEntry) ([][]byte, error) {
@@ -1615,6 +1628,7 @@ func wasmURLListJS(resourceNames []string) string {
 // resource (resourceNames[0]), where it was packed next to bundle.wasm.
 func generateVisualforcePage(appName, controllerClass string, resourceNames []string) string {
 	wasmExecURL := fmt.Sprintf("{!URLFOR($Resource.%s, 'wasm_exec.js')}", resourceNames[0])
+	eventsURL := fmt.Sprintf("{!URLFOR($Resource.%s, '%s')}", resourceNames[0], visualforceEventsFile)
 	// The $RemoteAction merge field takes only <controller>.<method> and appends
 	// the controller's namespace automatically; including a namespace prefix here
 	// (e.g. osgo.GoBridge) makes Visualforce reject the page. The controller
@@ -1631,6 +1645,7 @@ func generateVisualforcePage(appName, controllerClass string, resourceNames []st
 	<title>%[1]s</title>
 	<apex:slds />
 	<apex:includeScript value="%[2]s"/>
+	<apex:includeScript value="%[6]s"/>
 </head>
 <body class="slds-scope">
 	<div id="thunder-spinner" class="slds-spinner_container">
@@ -1688,6 +1703,20 @@ func generateVisualforcePage(appName, controllerClass string, resourceNames []st
 		}
 		globalThis.getPicklistValuesByRecordType = unsupported("getPicklistValuesByRecordType");
 		globalThis.getObjectInfo = unsupported("getObjectInfo");
+
+		// Platform events: lightning/empApi is Lightning-only, so subscribe through
+		// the Streaming API (CometD) with this page's session. The client ships
+		// in the app's static resource. A resource built by a thunder CLI that
+		// predates it leaves thunderSubscribe undefined, and api.Subscribe then
+		// reports that subscriptions are unavailable.
+		if (globalThis.thunderCometd) {
+			var events = globalThis.thunderCometd.createClient({
+				url: "/cometd/%[7]s",
+				sessionId: "{!JSENCODE($Api.Session_ID)}"
+			});
+			globalThis.thunderSubscribe = events.subscribe;
+			globalThis.thunderUnsubscribe = events.unsubscribe;
+		}
 
 		// Exit/navigation helpers. On a standalone page, navigate the top window.
 		globalThis.thunderExitToRecord = function (id) {
@@ -1760,7 +1789,7 @@ func generateVisualforcePage(appName, controllerClass string, resourceNames []st
 	</script>
 </body>
 </html>
-</apex:page>`, appName, wasmExecURL, wasmURLListJS(resourceNames), controllerClass, remoteActionClass)
+</apex:page>`, appName, wasmExecURL, wasmURLListJS(resourceNames), controllerClass, remoteActionClass, eventsURL, cometdAPIVersion)
 }
 
 // visualforcePageMetaXML returns the ApexPage metadata for a generated page.

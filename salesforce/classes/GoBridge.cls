@@ -2,6 +2,9 @@ global with sharing class GoBridge {
 	/**
 	 * Generic REST proxy for client-side Go WASM calls.
 	 * Mirrors Salesforce REST API endpoints via Apex @AuraEnabled method.
+	 * Queries and DML run in user mode, so the running user's object
+	 * permissions, field-level security, and sharing apply as they do to the
+	 * REST API.
 	 *
 	 * @param method HTTP method (GET, POST, PUT, DELETE)
 	 * @param url    Relative Salesforce REST API URL (e.g., '/services/data/v58.0/query?q=...')
@@ -112,7 +115,7 @@ global with sharing class GoBridge {
 	}
 
 	private static String handleAggregateQuery(String soql) {
-		List<SObject> records = Database.query(soql);
+		List<SObject> records = Database.query(soql, AccessLevel.USER_MODE);
 		Map<String, Object> result = new Map<String, Object>{
 			'totalSize' => records.size(),
 			'done' => true,
@@ -196,7 +199,7 @@ global with sharing class GoBridge {
 			start = 0;
 
 			try {
-				cursor = Database.getCursor(soql);
+				cursor = Database.getCursor(soql, AccessLevel.USER_MODE);
 			} catch (System.FatalCursorException e) {
 				// Handle Salesforce bug where some queries that return no results
 				// throw FatalCursorException when creating cursor
@@ -292,13 +295,97 @@ global with sharing class GoBridge {
 	}
 
 	/**
-	 * Handle sObject creation
+	 * Publishes platform events. Tests replace it, because the package defines
+	 * no platform event to publish.
+	 */
+	@TestVisible
+	private interface EventPublisher {
+		Database.SaveResult publish(SObject event);
+	}
+	private class EventBusPublisher implements EventPublisher {
+		public Database.SaveResult publish(SObject event) {
+			return EventBus.publish(event);
+		}
+	}
+
+	@TestVisible
+	private static EventPublisher eventPublisher = new EventBusPublisher();
+
+	/**
+	 * Platform events, and no other sObjects, have an API name ending in __e
+	 */
+	@TestVisible
+	private static Boolean isPlatformEventName(String objectName) {
+		return objectName != null && objectName.endsWithIgnoreCase('__e');
+	}
+
+	/**
+	 * Publish a platform event and return the body the REST API returns for a
+	 * POST to the event's sobjects URL.
+	 */
+	@TestVisible
+	private static String publishEvent(SObject event) {
+		Database.SaveResult saveResult = eventPublisher.publish(event);
+		return eventPublishResponse(saveResult.isSuccess(), saveResult.getId(), saveResult.getErrors());
+	}
+
+	/**
+	 * Build the REST API's response body from the result of a publish. For an
+	 * event that Salesforce queues for publishing, the result is successful and
+	 * its errors hold one entry with the status code OPERATION_ENQUEUED and the
+	 * event's UUID as its message. Such a result cannot be built with
+	 * JSON.deserialize, which reports a result with errors as failed, so tests
+	 * call this method with the parts of a result.
+	 */
+	@TestVisible
+	private static String eventPublishResponse(
+		Boolean success,
+		String eventId,
+		List<Database.Error> publishErrors) {
+		List<Map<String, Object>> errors = new List<Map<String, Object>>();
+		List<String> failures = new List<String>();
+		for (Database.Error err : publishErrors) {
+			errors.add(new Map<String, Object>{
+				'statusCode' => String.valueOf(err.getStatusCode()),
+				'message' => err.getMessage(),
+				'fields' => err.getFields()
+			});
+			failures.add(err.getStatusCode() + ': ' +
+				err.getMessage());
+		}
+		if (!success) {
+			throw new EventPublishException(String.join(failures, '; '));
+		}
+		Map<String, Object> result = new Map<String, Object>{
+			'id' => eventId,
+			'success' => true,
+			'errors' => errors
+		};
+		return JSON.serialize(result);
+	}
+
+	/**
+	 * Handle sObject creation. A platform event is published instead of
+	 * inserted, as the REST API does for a POST to an event's sobjects URL.
 	 */
 	private static String handleSObjectCreate(String body, Schema.SObjectType sobt) {
 		Map<String, Object> data = (Map<String, Object>)JSON.deserializeUntyped(body);
 		SObject sobj = sobt.newSObject();
 		setFieldsWithTypeConversion(sobj, data, sobt);
-		insert sobj;
+		Schema.DescribeSObjectResult describe = sobt.getDescribe();
+		if (isPlatformEventName(describe.getName())) {
+			// Below API version 67.0, EventBus.publish does not check the
+			// user's object permissions. The REST API requires Create on the
+			// event, so require it here.
+			if (!describe.isCreateable()) {
+				throw new EventPublishException(
+					'INSUFFICIENT_ACCESS: publishing ' + describe.getName() +
+						' requires the Create permission on the event'
+				);
+			}
+			return publishEvent(sobj);
+		}
+		insert as user sobj;
 		Map<String, Object> result = new Map<String, Object>{
 			'id' => (String)sobj.get('Id'),
 			'success' => true,
@@ -313,13 +400,12 @@ global with sharing class GoBridge {
 	private static String handleSObjectUpdate(
 		String body,
 		Schema.SObjectType sobt,
-		String recId
-	) {
+		String recId) {
 		Map<String, Object> data = (Map<String, Object>)JSON.deserializeUntyped(body);
 		SObject sobj = sobt.newSObject();
 		sobj.put('Id', recId);
 		setFieldsWithTypeConversion(sobj, data, sobt);
-		update sobj;
+		update as user sobj;
 		Map<String, Object> result = new Map<String, Object>{
 			'success' => true,
 			'errors' => new List<String>()
@@ -333,7 +419,7 @@ global with sharing class GoBridge {
 	private static String handleSObjectDelete(Schema.SObjectType sobt, String recId) {
 		SObject sobj = sobt.newSObject();
 		sobj.put('Id', recId);
-		delete sobj;
+		delete as user sobj;
 		Map<String, Object> result = new Map<String, Object>{
 			'success' => true,
 			'errors' => new List<String>()
@@ -493,8 +579,7 @@ global with sharing class GoBridge {
 	private static void setFieldsWithTypeConversion(
 		SObject sobj,
 		Map<String, Object> data,
-		Schema.SObjectType sobjType
-	) {
+		Schema.SObjectType sobjType) {
 		// Get field describe info once for the entire object
 		Map<String, Schema.SObjectField> fieldMap = sobjType.getDescribe().fields.getMap();
 
@@ -507,8 +592,7 @@ global with sharing class GoBridge {
 		SObject sobj,
 		String fieldName,
 		Object value,
-		Map<String, Schema.SObjectField> fieldMap
-	) {
+		Map<String, Schema.SObjectField> fieldMap) {
 		if (value == null) {
 			sobj.put(fieldName, null);
 			return;
@@ -586,8 +670,7 @@ global with sharing class GoBridge {
 
 	private static Object resolveReferenceExpression(
 		String expression,
-		Map<String, Map<String, Object>> referenceMap
-	) {
+		Map<String, Map<String, Object>> referenceMap) {
 		// Split by first dot to get referenceId and remaining path
 		Integer firstDot = expression.indexOf('.');
 		if (firstDot == -1) {
@@ -722,4 +805,7 @@ global with sharing class GoBridge {
 	}
 
 	class UnsupportedUrlException extends Exception {}
+
+	@TestVisible
+	class EventPublishException extends Exception {}
 }

@@ -108,6 +108,9 @@ type ComponentTableRow struct {
 type ComponentTableCell struct {
 	Content masc.ComponentOrHTML
 	Title   string // Optional tooltip text
+	// Wrap lets long content continue onto more lines. By default a cell
+	// shows one line and truncates the rest.
+	Wrap bool
 }
 
 func TableWithActions(headers []string, rows []TableRow) masc.ComponentOrHTML {
@@ -264,9 +267,15 @@ func TableWithComponents(headers []string, rows []ComponentTableRow) masc.Compon
 				break // Don't exceed header count
 			}
 
+			contentClass := "slds-truncate"
+			cellMarkup := []masc.Applyer{masc.Data("label", headers[i])}
+			if cell.Wrap {
+				contentClass = "slds-hyphenate"
+				cellMarkup = append(cellMarkup, masc.Class("slds-cell-wrap"))
+			}
 			content := elem.Div(
 				masc.Markup(
-					masc.Class("slds-truncate"),
+					masc.Class(contentClass),
 					masc.Property("title", cell.Title),
 				),
 				cell.Content,
@@ -276,10 +285,7 @@ func TableWithComponents(headers []string, rows []ComponentTableRow) masc.Compon
 				// First cell is a row header
 				cells = append(cells,
 					elem.TableHeader(
-						masc.Markup(
-							masc.Property("scope", "row"),
-							masc.Data("label", headers[i]),
-						),
+						masc.Markup(append(cellMarkup, masc.Property("scope", "row"))...),
 						content,
 					),
 				)
@@ -287,7 +293,7 @@ func TableWithComponents(headers []string, rows []ComponentTableRow) masc.Compon
 				// Regular data cell
 				cells = append(cells,
 					elem.TableData(
-						masc.Markup(masc.Data("label", headers[i])),
+						masc.Markup(cellMarkup...),
 						content,
 					),
 				)

@@ -18,7 +18,7 @@ Repository Structure:
 │  ├ classes/            Apex classes
 │  └ lwc/                LWC wrappers (`go`, `thunder`)
 ├ components/            MASC components for Thunder apps
-├ api/                   REST proxy for WASM apps, UI API metadata (GetObjectInfo, GetPicklistValuesByRecordType), Record API for convenient field access (StringValue, Value), Places API for address autocomplete, Settings API for Thunder configuration, and Exit API for application lifecycle management
+├ api/                   REST proxy for WASM apps, UI API metadata (GetObjectInfo, GetPicklistValuesByRecordType), Record API for convenient field access (StringValue, Value), Places API for address autocomplete, Settings API for Thunder configuration, Exit API for application lifecycle management, and Subscribe for platform events
 └ examples/              example Thunder applications
    ├ thunderDemo/        main demo app showcasing all components
    └ validation/         comprehensive form validation example
@@ -27,11 +27,16 @@ Repository Structure:
 Key parts:
 - **thunder LWC** (`c:thunder`):
   - Loads a Go WASM app as static resource, injects global API functions, and runs the app.
+  - Subscribes to platform events for the app through `lightning/empApi`.
   - Exposes the `recordId` from Lightning record pages to Go WASM code via `globalThis.recordId`.
 - **Thunder SLDS Components** (`components/`):
   - Go library offering SLDS-styled Masc components like `Button`, `DataTable`, `Grid`, `Textarea`, and `Stencil`.
 - **Apex GoBridge** (`salesforce/classes/GoBridge.cls`):
   - `@AuraEnabled callRest(...)` to map REST API calls to Apex.
+  - Runs queries and DML in user mode, in a `with sharing` class, so the
+    running user's object permissions, field-level security, and sharing
+    apply as they do to the REST API.
+  - Publishes a platform event for a POST to the event's sObject URL.
 - **thunder CLI** (`cmd/thunder`):
   -  Command-line tool to serve a Thunder app while in development and, and to
 	  build and deploy it to a Salesforce org.
@@ -41,7 +46,7 @@ Key parts:
 
 Getting Started:
 1. Install dependencies:
-   - Go 1.24+ (with WASM support)
+   - Go 1.26+ (with WASM support)
 	- [Force CLI](https://github.com/forcecli/force)
    - Lightning Web Security must be enabled in your Salesforce org
 2. Run the thunderDemo app locally:
@@ -86,6 +91,14 @@ Thunder provides a comprehensive set of SLDS-styled components for building Ligh
 - **`ModalWithClose`**: Modal with built-in close button and enhanced functionality
 - **`Form`**: Semantic form wrapper with proper SLDS styling
 - **`Container`**: Basic layout wrapper to avoid direct element usage
+- **`Box`**: Content inside a rounded border with padding
+- **`Toolbar`**: A row of buttons and status text, centered vertically, with space between items and below the row
+  ```go
+  components.Toolbar(
+      components.Button("Reload", components.VariantNeutral, onReload),
+      components.ColoredText("Loaded 10:40 AM", components.TextColorWeak, components.TextSmall),
+  )
+  ```
 - **`Spacer`**: Flexible spacing container with margin/padding options
 - **`MarginTop`**, **`MarginBottom`**, **`PaddingHorizontal`**, etc.: Semantic spacing components
 - **`Resizeable`**: Wraps content and invokes a callback whenever the browser window resizes. The callback receives a `*masc.Event` with `width` and `height` properties so applications can react to layout changes (for example, adjusting breakpoints).
@@ -98,6 +111,15 @@ Thunder provides a comprehensive set of SLDS-styled components for building Ligh
 
 ### Data Components
 - **`DataTable`**: Feature-rich data tables with sorting and actions
+- **`TableWithComponents`**: Table whose cells hold any component; set `Wrap` on a `ComponentTableCell` to let long content wrap in place of truncating it
+- **`DescriptionList`**: Labels beside their values, one pair per line
+  ```go
+  components.DescriptionList(
+      components.DescriptionItem{Label: "Status", Value: components.BadgeWithVariant("Healthy", components.BadgeSuccess)},
+      components.DescriptionItem{Label: "Last delivered", Value: masc.Text(lastDelivered)},
+  )
+  ```
+- **`StatTile`**: A count or short value in large text above a label, in a box
 - **`DataTableWithMenu`**: Enhanced data table with dropdown menu actions and loading states
 - **`Lookup`**: Search and selection for related records
 - **`AddressAutocomplete`**: Google Maps Places API integration for address input with autocomplete suggestions
@@ -106,6 +128,9 @@ Thunder provides a comprehensive set of SLDS-styled components for building Ligh
 - **`Button`**: Action buttons with variant styling (Neutral, Brand, Destructive)
 - **`LoadingButton`**: Button with built-in spinner and disabled state
 - **`Badge`**: Status indicators and labels
+- **`BadgeWithVariant`**: Badge in a colour: `BadgeSuccess`, `BadgeWarning`, `BadgeError`, `BadgeInverse`
+- **`ExternalLink`**: Link that opens in a new browser tab, for links to records from inside an app's frame
+- **`LinkButton`**: Button that looks like a link, for actions such as showing or hiding details
 - **`Breadcrumb`**: Navigation hierarchy display
 - **`Icon`**: SLDS icon integration
 - **`ProgressBar`**: Progress indication for long-running operations
@@ -119,6 +144,8 @@ Thunder provides a comprehensive set of SLDS-styled components for building Ligh
 - **`Text`**: Styled text with size variants (Small, Regular, Large)
 - **`Paragraph`**: Paragraph elements with text styling
 - **`Heading`**: Heading elements (H1/H2/H3) with semantic sizing (Small, Medium, Large)
+- **`ColoredText`** & **`ColoredParagraph`**: Text in a colour (`TextColorWeak`, `TextColorError`, `TextColorSuccess`) with an optional size
+- **`PreformattedText`**: Text with its line breaks kept, on a shaded background, for error messages and response bodies
 
 ### Component Features
 - **Complete Abstraction**: No direct SLDS classes or masc elements required in application code
@@ -300,6 +327,127 @@ components.ValidatedRadioButtonGroup("Gender", "patient-gender", genderOptions, 
 })
 ```
 
+## Platform Events
+
+### Subscribing
+
+`api.Subscribe` delivers the events published on a streaming channel to the
+app: a platform event (`/event/Order_Shipped__e`), a custom channel
+(`/event/Orders__chn`), or change data capture (`/data/AccountChangeEvent`).
+The call is the same wherever the app runs; the transport differs:
+
+| Where the app runs | How events arrive |
+| --- | --- |
+| Lightning (the thunder LWC) | `lightning/empApi` |
+| `thunder serve` | The dev server subscribes through the Streaming API (CometD) with the CLI's session and relays the events to the browser over `/thunder/events` |
+| Visualforce (`--visualforce`) | The page subscribes through the Streaming API (CometD) with its own session ID, using `thunder_events.js` from the app's static resource |
+
+empApi is built on CometD, so every transport delivers the same message, and an
+event has the same fields and replay ID locally as in the org.
+
+`Subscribe` takes the channel and where to start: `api.ReplayNewEvents`,
+`api.ReplayAllEvents` (the events Salesforce still retains, then new ones), or
+the `ReplayID` of the last event the app handled. `Subscription.Next` blocks
+until the next event, so call both from a masc `Cmd` and issue the `Cmd` again
+after each event:
+
+```go
+type orderShipped struct {
+	OrderNumber string `json:"Order_Number__c"`
+}
+
+type subscribedMsg struct {
+	Sub *api.Subscription
+	Err error
+}
+
+type eventMsg struct {
+	Event api.Event
+	Err   error
+}
+
+func subscribeCmd() masc.Msg {
+	sub, err := api.Subscribe("/event/Order_Shipped__e", api.ReplayNewEvents)
+	return subscribedMsg{Sub: sub, Err: err}
+}
+
+func waitForEvent(sub *api.Subscription) masc.Cmd {
+	return func() masc.Msg {
+		event, err := sub.Next()
+		return eventMsg{Event: event, Err: err}
+	}
+}
+
+func (m *Model) Update(msg masc.Msg) (masc.Model, masc.Cmd) {
+	switch msg := msg.(type) {
+	case subscribedMsg:
+		if msg.Err != nil {
+			m.err = msg.Err.Error()
+			return m, nil
+		}
+		m.sub = msg.Sub
+		return m, waitForEvent(m.sub)
+	case eventMsg:
+		if errors.Is(msg.Err, api.ErrSubscriptionClosed) {
+			return m, nil
+		}
+		if msg.Err != nil {
+			// The connection reported a problem and keeps retrying.
+			m.err = msg.Err.Error()
+			return m, waitForEvent(m.sub)
+		}
+		var shipped orderShipped
+		if err := msg.Event.Decode(&shipped); err == nil {
+			m.shipped = append(m.shipped, shipped.OrderNumber)
+		}
+		return m, waitForEvent(m.sub)
+	}
+	return m, nil
+}
+```
+
+`Event.Payload` holds the event's fields as JSON, `Event.Data` the whole `data`
+object of the message (schema ID and event metadata included), and
+`Subscription.Close` ends the subscription.
+
+The running user needs read access to the event. A refused subscription, such
+as a channel that does not exist, is returned by `Subscribe` as an error with
+Salesforce's message.
+
+A host page provides subscriptions to the WASM app through two global
+functions: `thunderSubscribe(channel, replayId, onMessage, onError)`, which
+resolves to a handle once Salesforce accepts the subscription and then calls
+`onMessage` with each message as a JSON string, and
+`thunderUnsubscribe(handle)`.
+
+On a Visualforce page, all subscriptions share one Streaming API client, and
+two subscriptions to the same channel share one server subscription, so the
+replay ID of the first one decides where the channel starts. A Visualforce page
+written by hand (not generated by `thunder deploy --visualforce`) needs the two
+additions the generated page has: an `<apex:includeScript>` for
+`thunder_events.js` in the app's static resource, and the script lines that
+call `thunderCometd.createClient` with `{!$Api.Session_ID}`.
+
+### Publishing
+
+Publish a platform event the way the REST API does, with a POST to the event's
+sObject URL. `GoBridge` publishes it with `EventBus.publish`; under
+`thunder serve` the request goes to the REST API itself.
+
+```go
+body, _ := json.Marshal(map[string]any{"Order_Number__c": "1000"})
+resp, err := api.Post("/services/data/v58.0/sobjects/Order_Shipped__e", body)
+```
+
+The response is the REST API's: `success`, and for an event that Salesforce
+queued for publishing, one `errors` entry with the status code
+`OPERATION_ENQUEUED` and the event's UUID as its message. A publish that fails
+returns an error. Several events can be published in one composite request.
+Do not rely on `allOrNone` to cancel an event: `GoBridge` rolls the request
+back to a savepoint when a subrequest fails, and in an Apex test an event
+published before such a rollback was still delivered. The running user needs
+the Create permission on the event.
+
 ## Examples
 
 The `examples/` directory contains complete Thunder applications demonstrating different patterns:
@@ -357,6 +505,7 @@ thunder deploy [dir] --visualforce # deploy as a Visualforce page (runs outside 
 - Builds the app in dev mode (`GOOS=js GOARCH=wasm -tags dev`).
 - Serves on `http://localhost:PORT`, auto-rebuilds on file changes.
 - Proxies `/services/...` REST calls to your Salesforce org via CLI auth.
+- Relays streaming channels to `api.Subscribe` over `/thunder/events`, subscribing with the CLI's session (see [Platform Events](#platform-events)).
 - Opens your default browser to the served app URL.
 
 The CLI watches Go source files (`.go`, `go.mod`, `go.sum`) and automatically rebuilds the WASM bundle on changes. Refresh the browser to load the latest build.
@@ -393,6 +542,7 @@ With `--visualforce`, `thunder deploy`:
 - Reaches the REST proxy (`get`/`post`/`patch`/`delete`) through JavaScript Remoting against the package's `osgo.GoBridge` controller (`osgo.GoBridge.remoteCallRest`) rather than the `@AuraEnabled` path the LWC uses.
 - With `--tab`, adds a CustomTab pointing at the page and opens it; otherwise opens `/apex/<Page>` directly.
 - Reads record context from the page's `?id=` URL parameter (exposed to the app as `recordId`).
+- Loads `thunder_events.js` from the first WASM static resource and subscribes to platform events through the Streaming API with the page's session ID (see [Platform Events](#platform-events)).
 
 Adding `--thunder-dev` deploys the proxy unmanaged instead of using the package:
 the `GoBridge` classes and the `Thunder_Settings__c` object are bundled into the
@@ -403,7 +553,8 @@ developing against thunder itself; otherwise the `osgo` package supplies them.
 > The Visualforce page calls `osgo.GoBridge.remoteCallRest` as a `@RemoteAction`
 > across the package namespace, so `GoBridge` and `remoteCallRest` are declared
 > `global`. Rebuild and publish a new `osgo` package version (and update
-> `osgoPackageVersionId`) after changing either.
+> `osgoPackageVersionId`) after changing either (`make package-version` and
+> `make release`).
 
 Limitations: the Lightning UI API adapters (`getPicklistValuesByRecordType`,
 `getObjectInfo`) are only available inside Lightning, so they are unavailable on

@@ -284,11 +284,14 @@ func Test_runtimeExtras_ships_wasm_exec_without_visualforce_flag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runtimeExtras returned error: %v", err)
 	}
-	if len(extras) != 1 || extras[0].name != "wasm_exec.js" {
-		t.Fatalf("expected a single wasm_exec.js entry, got %v", extras)
+	if len(extras) != 2 || extras[0].name != "wasm_exec.js" || extras[1].name != "thunder_events.js" {
+		t.Fatalf("expected wasm_exec.js and thunder_events.js entries, got %d entries", len(extras))
 	}
 	if len(extras[0].data) == 0 {
 		t.Error("wasm_exec.js entry is empty")
+	}
+	if !bytes.Contains(extras[1].data, []byte("thunderCometd")) {
+		t.Error("thunder_events.js entry does not define the Streaming API client")
 	}
 }
 
@@ -345,6 +348,13 @@ func Test_generateVisualforcePage_wires_runtime_and_remoting(t *testing.T) {
 		`<title>Clinic Scheduler</title>`,
 		// Absent ?id= must surface as undefined so api.RecordId() reports "no record".
 		`var recordId = recordIdParam || undefined;`,
+		// api.Subscribe: the Streaming API client loads from the static resource
+		// and subscribes with the page's session.
+		`<apex:includeScript value="{!URLFOR($Resource.ClinicScheduler, 'thunder_events.js')}"/>`,
+		`url: "/cometd/58.0"`,
+		`sessionId: "{!JSENCODE($Api.Session_ID)}"`,
+		`globalThis.thunderSubscribe = events.subscribe;`,
+		`globalThis.thunderUnsubscribe = events.unsubscribe;`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("generated page missing %q\n%s", want, page)

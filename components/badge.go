@@ -57,3 +57,31 @@ func Pill(label string, onRemove func(*masc.Event)) masc.ComponentOrHTML {
 	}
 	return elem.Span(args...)
 }
+
+// BadgeVariant selects the colour of a badge.
+type BadgeVariant string
+
+const (
+	// BadgeDefault is the standard grey badge.
+	BadgeDefault BadgeVariant = ""
+	// BadgeSuccess is a green badge.
+	BadgeSuccess BadgeVariant = "slds-theme_success"
+	// BadgeWarning is a yellow badge.
+	BadgeWarning BadgeVariant = "slds-theme_warning"
+	// BadgeError is a red badge.
+	BadgeError BadgeVariant = "slds-theme_error"
+	// BadgeInverse is a dark badge.
+	BadgeInverse BadgeVariant = "slds-badge_inverse"
+)
+
+// BadgeWithVariant renders an SLDS badge in the colour given by variant.
+func BadgeWithVariant(label string, variant BadgeVariant) masc.ComponentOrHTML {
+	classes := []string{"slds-badge"}
+	if variant != BadgeDefault {
+		classes = append(classes, string(variant))
+	}
+	return elem.Span(
+		masc.Markup(masc.Class(classes...)),
+		masc.Text(label),
+	)
+}

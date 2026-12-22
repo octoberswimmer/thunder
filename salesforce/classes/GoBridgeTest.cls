@@ -97,6 +97,114 @@ private class GoBridgeTest {
 		System.assertEquals('VA', acct.Type);
 	}
 
+	private static User minimumAccessUser() {
+		Profile minimumAccess = [SELECT Id FROM Profile WHERE Name = 'Minimum Access - Salesforce'];
+		User u = new User(
+			ProfileId = minimumAccess.Id,
+			LastName = 'MinimumAccess',
+			Alias = 'minacc',
+			Email = 'minimum.access@example.com',
+			Username = 'minimum.access.' + System.currentTimeMillis() + '@example.com',
+			EmailEncodingKey = 'UTF-8',
+			LanguageLocaleKey = 'en_US',
+			LocaleSidKey = 'en_US',
+			TimeZoneSidKey = 'America/Chicago'
+		);
+		insert u;
+		return u;
+	}
+
+	@isTest
+	static void query_refuses_an_object_the_user_cannot_read() {
+		insert new Account(Name = 'Hidden');
+		String url = '/services/data/v58.0/query?q=' +
+			EncodingUtil.urlEncode('SELECT Id, Name FROM Account', 'UTF-8');
+		System.runAs(minimumAccessUser()) {
+			try {
+				GoBridge.callRest('GET', url, null);
+				System.assert(false, 'a query of an object the user cannot read should fail');
+			} catch (QueryException e) {
+				System.assert(e.getMessage().contains('Account'), e.getMessage());
+			}
+		}
+	}
+
+	@isTest
+	static void aggregate_query_refuses_an_object_the_user_cannot_read() {
+		insert new Account(Name = 'Hidden');
+		String url = '/services/data/v58.0/query?q=' +
+			EncodingUtil.urlEncode('SELECT COUNT(Id) cnt FROM Account', 'UTF-8');
+		System.runAs(minimumAccessUser()) {
+			try {
+				GoBridge.callRest('GET', url, null);
+				System.assert(false, 'an aggregate query of an object the user cannot read should fail');
+			} catch (QueryException e) {
+				System.assert(e.getMessage().contains('Account'), e.getMessage());
+			}
+		}
+	}
+
+	@isTest
+	static void create_refuses_an_object_the_user_cannot_create() {
+		String url = '/services/data/v58.0/sobjects/Account';
+		System.runAs(minimumAccessUser()) {
+			try {
+				GoBridge.callRest('POST', url, '{"Name":"NotAllowed"}');
+				System.assert(false, 'a create the user has no permission for should fail');
+			} catch (Exception e) {
+				System.assert(e.getMessage().contains('Account'), e.getMessage());
+			}
+		}
+		System.assertEquals(0, [SELECT COUNT() FROM Account WHERE Name = 'NotAllowed']);
+	}
+
+	@isTest
+	static void update_and_delete_refuse_an_object_the_user_cannot_edit() {
+		Account acct = new Account(Name = 'Unchanged');
+		insert acct;
+		String url = '/services/data/v58.0/sobjects/Account/' + acct.Id;
+		System.runAs(minimumAccessUser()) {
+			try {
+				GoBridge.callRest('PATCH', url, '{"Name":"Changed"}');
+				System.assert(false, 'an update the user has no permission for should fail');
+			} catch (Exception e) {
+				System.assert(e.getMessage().contains('Account'), e.getMessage());
+			}
+			try {
+				GoBridge.callRest('DELETE', url, null);
+				System.assert(false, 'a delete the user has no permission for should fail');
+			} catch (Exception e) {
+				System.assert(e.getMessage().contains('Account'), e.getMessage());
+			}
+		}
+		System.assertEquals('Unchanged', [SELECT Name FROM Account WHERE Id = :acct.Id].Name);
+	}
+
+	@isTest
+	static void composite_request_reports_a_refused_update_as_a_failed_sub_request() {
+		Account acct = new Account(Name = 'Unchanged');
+		insert acct;
+		String body = JSON.serialize(new Map<String, Object>{
+			'allOrNone' => false,
+			'compositeRequest' => new List<Object>{
+				new Map<String, Object>{
+					'method' => 'PATCH',
+					'url' => '/services/data/v58.0/sobjects/Account/' + acct.Id,
+					'referenceId' => 'r0',
+					'body' => new Map<String, Object>{ 'Name' => 'Changed' }
+				}
+			}
+		});
+		String jsonResp;
+		System.runAs(minimumAccessUser()) {
+			jsonResp = GoBridge.callRest('POST', '/services/data/v58.0/composite', body);
+		}
+		Map<String, Object> result = (Map<String, Object>)JSON.deserializeUntyped(jsonResp);
+		Map<String, Object> sub = (Map<String, Object>)((List<Object>)result.get('compositeResponse'))[0];
+		System.assertEquals(400, sub.get('httpStatusCode'));
+		System.assertEquals('Unchanged', [SELECT Name FROM Account WHERE Id = :acct.Id].Name);
+	}
+
 	@isTest
 	static void should_update_sobjects_via_callRest() {
 		Account acct = new Account(Name = 'InitialName', Type = 'VA');
@@ -1085,5 +1193,97 @@ private class GoBridgeTest {
 
 		Map<String, Object> result = (Map<String, Object>)JSON.deserializeUntyped(viaRemote);
 		System.assertEquals(3, (Integer)result.get('totalSize'), 'totalSize should match inserted records');
+	}
+
+	// Stands in for EventBus.publish, because the package defines no platform
+	// event. It returns the SaveResult it was given and records the events.
+	private class RecordingEventPublisher implements GoBridge.EventPublisher {
+		public List<SObject> published = new List<SObject>();
+		private Database.SaveResult saveResult;
+
+		RecordingEventPublisher(String saveResultJson) {
+			this.saveResult = (Database.SaveResult)JSON.deserialize(saveResultJson, Database.SaveResult.class);
+		}
+
+		public Database.SaveResult publish(SObject event) {
+			published.add(event);
+			return saveResult;
+		}
+	}
+
+	@isTest
+	static void should_identify_platform_events_by_api_name() {
+		System.assertEquals(true, GoBridge.isPlatformEventName('Low_Ink__e'));
+		System.assertEquals(true, GoBridge.isPlatformEventName('acme__Low_Ink__e'));
+		System.assertEquals(false, GoBridge.isPlatformEventName('Account'));
+		System.assertEquals(false, GoBridge.isPlatformEventName('Low_Ink__c'));
+		System.assertEquals(false, GoBridge.isPlatformEventName('AccountChangeEvent'));
+		System.assertEquals(false, GoBridge.isPlatformEventName(null));
+	}
+
+	@isTest
+	static void should_publish_the_event_and_return_its_id() {
+		RecordingEventPublisher publisher = new RecordingEventPublisher(
+			'{"success":true,"id":"e01xx0000000001AAA"}'
+		);
+		GoBridge.eventPublisher = publisher;
+		Account event = new Account(Name = 'Stands in for an event');
+
+		String jsonResp = GoBridge.publishEvent(event);
+
+		System.assertEquals(1, publisher.published.size(), 'the event should be published once');
+		System.assert(publisher.published[0] === event, 'the event built from the request should be published');
+		Map<String, Object> result = (Map<String, Object>)JSON.deserializeUntyped(jsonResp);
+		System.assertEquals(true, result.get('success'));
+		System.assertEquals('e01xx0000000001AAA', result.get('id'));
+		System.assertEquals(0, ((List<Object>)result.get('errors')).size());
+	}
+
+	@isTest
+	static void should_return_the_rest_api_publish_result_for_a_queued_event() {
+		// A result with errors deserializes as failed, so take the
+		// OPERATION_ENQUEUED entry from one and pass success separately.
+		Database.SaveResult withEnqueuedEntry = (Database.SaveResult)JSON.deserialize('{"success":false,"errors":[' +
+			'{"statusCode":"OPERATION_ENQUEUED","message":"232fd30e-0a71-42bd-a97b-be0e329b2ded","fields":[]}]}',
+			Database.SaveResult.class);
+
+		String jsonResp = GoBridge.eventPublishResponse(true, 'e01xx0000000001AAA', withEnqueuedEntry.getErrors());
+
+		Map<String, Object> result = (Map<String, Object>)JSON.deserializeUntyped(jsonResp);
+		System.assertEquals(true, result.get('success'));
+		System.assertEquals('e01xx0000000001AAA', result.get('id'));
+		List<Object> errors = (List<Object>)result.get('errors');
+		System.assertEquals(1, errors.size(), 'errors should hold the enqueued status');
+		Map<String, Object> enqueued = (Map<String, Object>)errors[0];
+		System.assertEquals('OPERATION_ENQUEUED', enqueued.get('statusCode'));
+		System.assertEquals('232fd30e-0a71-42bd-a97b-be0e329b2ded', enqueued.get('message'), 'message should be the event UUID');
+		System.assertEquals(0, ((List<Object>)enqueued.get('fields')).size());
+	}
+
+	@isTest
+	static void should_throw_the_publish_errors_when_an_event_is_not_published() {
+		GoBridge.eventPublisher = new RecordingEventPublisher(
+			'{"success":false,"errors":[' +
+				'{"statusCode":"REQUIRED_FIELD_MISSING","message":"Required fields are missing: [Printer_Model__c]","fields":["Printer_Model__c"]}]}'
+		);
+
+		try {
+			GoBridge.publishEvent(new Account(Name = 'Stands in for an event'));
+			System.assert(false, 'a failed publish should throw');
+		} catch (GoBridge.EventPublishException e) {
+			System.assertEquals('REQUIRED_FIELD_MISSING: Required fields are missing: [Printer_Model__c]', e.getMessage());
+		}
+	}
+
+	@isTest
+	static void should_insert_and_not_publish_sobjects_that_are_not_platform_events() {
+		RecordingEventPublisher publisher = new RecordingEventPublisher('{"success":true,"errors":[]}');
+		GoBridge.eventPublisher = publisher;
+
+		String jsonResp = GoBridge.callRest('POST', '/services/data/v58.0/sobjects/Account', '{"Name":"NotAnEvent"}');
+
+		Map<String, Object> result = (Map<String, Object>)JSON.deserializeUntyped(jsonResp);
+		System.assertEquals(0, publisher.published.size(), 'an Account should not be published as an event');
+		System.assertEquals(1, [SELECT COUNT() FROM Account WHERE Id = :(String)result.get('id')]);
 	}
 }

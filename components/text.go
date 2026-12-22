@@ -23,6 +23,32 @@ const (
 	HeadingLarge  HeadingSize = "slds-text-heading_large"
 )
 
+// TextColor defines text colour variants.
+type TextColor string
+
+const (
+	// TextColorDefault leaves the text in the inherited colour.
+	TextColorDefault TextColor = ""
+	// TextColorWeak is grey, for secondary information.
+	TextColorWeak TextColor = "slds-text-color_weak"
+	// TextColorError is red.
+	TextColorError TextColor = "slds-text-color_error"
+	// TextColorSuccess is green.
+	TextColorSuccess TextColor = "slds-text-color_success"
+)
+
+func textClasses(color TextColor, size []TextSize) []string {
+	s := TextRegular
+	if len(size) > 0 {
+		s = size[0]
+	}
+	classes := []string{string(s)}
+	if color != TextColorDefault {
+		classes = append(classes, string(color))
+	}
+	return classes
+}
+
 // Text renders styled text content.
 func Text(content string, size ...TextSize) masc.ComponentOrHTML {
 	s := TextRegular
@@ -43,6 +69,22 @@ func Paragraph(content string, size ...TextSize) masc.ComponentOrHTML {
 	}
 	return elem.Paragraph(
 		masc.Markup(masc.Class(string(s))),
+		masc.Text(content),
+	)
+}
+
+// ColoredText renders inline text in the given colour and optional size.
+func ColoredText(content string, color TextColor, size ...TextSize) masc.ComponentOrHTML {
+	return elem.Span(
+		masc.Markup(masc.Class(textClasses(color, size)...)),
+		masc.Text(content),
+	)
+}
+
+// ColoredParagraph renders a paragraph in the given colour and optional size.
+func ColoredParagraph(content string, color TextColor, size ...TextSize) masc.ComponentOrHTML {
+	return elem.Paragraph(
+		masc.Markup(masc.Class(textClasses(color, size)...)),
 		masc.Text(content),
 	)
 }
